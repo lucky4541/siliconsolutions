@@ -6,9 +6,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/db',{recursive:true});fs.copyFileSync('db/schema.sql','dist/db/schema.sql')\"",
     "start": "node dist/src/index.js",
-    "db:schema": "tsx scripts/apply-schema.ts",
+    "db:schema": "node dist/scripts/apply-schema.js",
     "db:import": "tsx scripts/import-mysql-dump.ts",
     "user:create": "tsx scripts/create-user.ts"
   },
@@ -31,7 +31,6 @@
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.6",
     "@types/nodemailer": "^8.0.2",
-    "@types/pg": "^8.23.1",
     "typescript": "^5.9.3"
   }
 }
