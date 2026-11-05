@@ -1011,3 +1011,26 @@ BEGIN
     INSERT INTO schema_upgrades (name) VALUES ('operations_permissions');
   END IF;
 END $$;
+
+-- Symptoms on sales leads (picked under each major problem; copied to the job sheet on conversion)
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS symptoms text[] NOT NULL DEFAULT '{}';
+
+-- Job sheets made from sales leads came in as "Sales Lead" (older conversions were saved as Direct Walk-In)
+UPDATE jobsheets SET call_type = 'Sales Lead' WHERE lead_id IS NOT NULL AND call_type = 'Direct Walk-In';
+
+-- Device type on models, so the job sheet only lists e.g. smartphone models under "Smart Phone".
+ALTER TABLE device_models ADD COLUMN IF NOT EXISTS device_type text NOT NULL DEFAULT '';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'model_device_types') THEN
+    -- Learn each model's type from past job sheets (most used device type for that brand + model).
+    UPDATE device_models m SET device_type = x.device_type
+    FROM (
+      SELECT DISTINCT ON (dm.id) dm.id, j.device_type
+      FROM device_models dm JOIN brands b ON b.id = dm.brand_id
+      JOIN jobsheets j ON lower(j.brand) = lower(b.name) AND lower(trim(j.model)) = lower(trim(dm.name)) AND j.device_type <> ''
+      GROUP BY dm.id, j.device_type ORDER BY dm.id, count(*) DESC
+    ) x WHERE x.id = m.id AND m.device_type = '';
+    INSERT INTO schema_upgrades (name) VALUES ('model_device_types');
+  END IF;
+END $$;

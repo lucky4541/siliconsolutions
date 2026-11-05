@@ -11,10 +11,10 @@ const REPAIR_LABELS: Record<number, string> = {
   1: "Open", 2: "Work in progress", 3: "Waiting for parts", 4: "Waiting for customer approval", 5: "Repair completed",
   6: "Non repairable", 7: "Customer rejected", 8: "In observation", 9: "Returned without repair",
 };
-import { HttpError, Where, idParam, money, nextNumber, optDate, paging, parse, partSources, str, updateSet, upsertCustomer } from "../lib.js";
+import { HttpError, Where, checkMobile, idParam, money, nextNumber, optDate, paging, parse, partSources, str, updateSet, upsertCustomer } from "../lib.js";
 
 const strList = z.array(z.string().trim()).default([]);
-const CALL_TYPES = ["Direct Walk-In", "Dealer", "Freelancer", "Account Manager", "Corporate Client"] as const;
+const CALL_TYPES = ["Direct Walk-In", "Dealer", "Freelancer", "Account Manager", "Corporate Client", "Sales Lead"] as const;
 
 const jobsheetSchema = z.object({
   title: str,
@@ -166,7 +166,7 @@ jobsheetsRouter.get("/next-number", async (_req, res) => {
  * Matches existing names case-insensitively, so it never creates duplicates.
  */
 jobsheetsRouter.post("/catalog", async (req, res) => {
-  const d = parse(z.object({ brand: z.string().trim().min(1, "Brand is required").max(100), model: z.string().trim().max(150).optional() }), req.body);
+  const d = parse(z.object({ brand: z.string().trim().min(1, "Brand is required").max(100), model: z.string().trim().max(150).optional(), device_type: z.string().trim().max(60).default("") }), req.body);
   const out = await tx(async (c) => {
     await c.query("SELECT pg_advisory_xact_lock(hashtext('catalog-quick-add'))");
     let brand = (await c.query("SELECT id, name FROM brands WHERE lower(name) = lower($1)", [d.brand])).rows[0];
@@ -174,10 +174,12 @@ jobsheetsRouter.post("/catalog", async (req, res) => {
     if (!brand) brand = (await c.query("INSERT INTO brands (name) VALUES ($1) RETURNING id, name", [d.brand])).rows[0];
     let model = null, modelCreated = false;
     if (d.model) {
-      model = (await c.query("SELECT id, name FROM device_models WHERE brand_id = $1 AND lower(name) = lower($2)", [brand.id, d.model])).rows[0];
+      model = (await c.query("SELECT id, name, device_type FROM device_models WHERE brand_id = $1 AND lower(name) = lower($2)", [brand.id, d.model])).rows[0];
       if (!model) {
-        model = (await c.query("INSERT INTO device_models (brand_id, name) VALUES ($1, $2) RETURNING id, name", [brand.id, d.model])).rows[0];
+        model = (await c.query("INSERT INTO device_models (brand_id, name, device_type) VALUES ($1, $2, $3) RETURNING id, name, device_type", [brand.id, d.model, d.device_type])).rows[0];
         modelCreated = true;
+      } else if (!model.device_type && d.device_type) {
+        await c.query("UPDATE device_models SET device_type = $2 WHERE id = $1", [model.id, d.device_type]);
       }
     }
     return { brand, model, brandCreated, modelCreated };
@@ -287,6 +289,8 @@ jobsheetsRouter.post("/", async (req, res) => {
   const data = parse(jobsheetSchema, req.body);
   const created = await tx(async (c) => {
     checkIdentifier(data);
+    checkMobile("Mobile number", data.phone, undefined, true);
+    checkMobile("Alternate number", data.alt_phone);
     await checkCallType(c, data);
     const customer_id = await upsertCustomer(c, {
       title: data.title, name: data.customer_name, phone: data.phone, alt_phone: data.alt_phone,
@@ -315,8 +319,10 @@ jobsheetsRouter.put("/:id", async (req, res) => {
   const id = idParam(req);
   const data = parse(jobsheetSchema, req.body);
   const updated = await tx(async (c) => {
-    const old = (await c.query("SELECT imei FROM jobsheets WHERE id = $1", [id])).rows[0];
+    const old = (await c.query("SELECT imei, phone, alt_phone FROM jobsheets WHERE id = $1", [id])).rows[0];
     checkIdentifier(data, old?.imei);
+    checkMobile("Mobile number", data.phone, old?.phone, true);
+    checkMobile("Alternate number", data.alt_phone, old?.alt_phone);
     await checkCallType(c, data);
     const customer_id = await upsertCustomer(c, {
       title: data.title, name: data.customer_name, phone: data.phone, alt_phone: data.alt_phone,

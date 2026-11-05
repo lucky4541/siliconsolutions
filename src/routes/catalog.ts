@@ -11,14 +11,14 @@ export const brandsRouter = crudRouter({
   schema: z.object({ name, manufacturer: str }),
   searchCols: ["t.name", "t.manufacturer"],
   orderBy: "t.name",
-  select: "t.*, (SELECT count(*) FROM device_models m WHERE m.brand_id = t.id) AS model_count",
+  select: "t.*, (SELECT count(*) FROM device_models m WHERE m.brand_id = t.id) AS model_count, ARRAY(SELECT DISTINCT m.device_type FROM device_models m WHERE m.brand_id = t.id AND m.device_type <> '') AS device_types",
 });
 
 export const modelsRouter = crudRouter({
   table: "device_models",
-  schema: z.object({ name, brand_id: z.coerce.number().int().positive() }),
+  schema: z.object({ name, brand_id: z.coerce.number().int().positive(), device_type: z.string().trim().max(60).default("") }),
   searchCols: ["t.name", "b.name"],
-  filters: { brand_id: "int" },
+  filters: { brand_id: "int", device_type: "text" },
   orderBy: "b.name, t.name",
   select: "t.*, b.name AS brand_name",
   joins: "LEFT JOIN brands b ON b.id = t.brand_id",

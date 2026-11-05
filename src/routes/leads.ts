@@ -4,7 +4,7 @@ import { z } from "zod";
 import { can } from "../auth.js";
 import { pool, query, tx } from "../db.js";
 import {
-  HttpError, Where, computeTotals, getSetting, idParam, money, nextNumber, optDate, paging, parse, str, upsertCustomer,
+  HttpError, Where, checkMobile, computeTotals, getSetting, idParam, money, nextNumber, optDate, paging, parse, str, upsertCustomer,
 } from "../lib.js";
 import { leadEvent, notifyPermission, notifyUsers } from "../notify.js";
 
@@ -80,6 +80,7 @@ const leadSchema = z.object({
   brand: z.string().trim().min(1, "Brand is required"),
   model: str, imei: str, device_color: str,
   problems: z.array(z.string().trim()).default([]),
+  symptoms: z.array(z.string().trim()).default([]),
   description: z.string().trim().min(1, "Describe the problem"),
   expected_price: z.coerce.number().min(0).nullable().optional(),
 });
@@ -105,7 +106,7 @@ leadsRouter.get("/", async (req, res) => {
   const { page, pageSize, offset } = paging(req);
   const all = req.query.all === "1";
   const [{ rows }, total, counts] = await Promise.all([
-    query(`SELECT l.id, l.lead_no, l.title, l.customer_name, l.phone, l.brand, l.model, l.device_type, l.status, l.problems,
+    query(`SELECT l.id, l.lead_no, l.title, l.customer_name, l.phone, l.brand, l.model, l.device_type, l.status, l.problems, l.symptoms,
                   l.created_at, l.updated_at, l.jobsheet_id, l.pickup_mode, u.name AS sales_name,
                   q.total AS quote_total, q.version AS quote_version, q.status AS quote_status,
                   j.jobsheet_no, j.repair_status
@@ -137,6 +138,8 @@ leadsRouter.post("/", async (req, res) => {
     photos: z.array(photo).max(6, "up to 6 photos").default([]),
     sales_user_id: z.coerce.number().int().positive().optional(),
   }), req.body);
+  checkMobile("Mobile number", data.phone, undefined, true);
+  checkMobile("Alternate number", data.alt_phone);
   // Sales people always own what they create; admins may create on behalf of a sales person.
   const owner = can(req, "quotations.manage") && data.sales_user_id ? data.sales_user_id : req.user!.id;
   const lead = await tx(async (c) => {
@@ -376,14 +379,14 @@ leadsRouter.post("/:id/receive", async (req, res) => {
     const js = (await c.query(
       `INSERT INTO jobsheets (jobsheet_no, customer_id, title, customer_name, phone, alt_phone, email, address, state,
          service_type, device_type, brand, model, imei, device_color, device_config, warranty_type, estimated_cost, advance_paid,
-         expected_delivery, problems, accessories, lock_type, lock_value, remarks, technician_remarks, reference, lead_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28) RETURNING *`,
+         expected_delivery, problems, symptoms, accessories, lock_type, lock_value, remarks, technician_remarks, reference, lead_id, call_type)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30) RETURNING *`,
       [jobsheet_no, customer_id, lead.title, lead.customer_name, lead.phone, lead.alt_phone, lead.email, lead.address, lead.state,
        lead.pickup_mode === "sales" ? "Pickup" : "Walk-In", lead.device_type, lead.brand, lead.model, extra.imei || lead.imei,
        extra.device_color || lead.device_color, extra.device_config, "No Warranty", quote ? String(quote.total) : "",
-       extra.advance_paid, expected, lead.problems, extra.accessories, extra.lock_type, extra.lock_value,
+       extra.advance_paid, expected, lead.problems, lead.symptoms ?? [], extra.accessories, extra.lock_type, extra.lock_value,
        `${lead.description}${quote ? `\nApproved quotation ${lead.lead_no} v${quote.version}: ${inr(quote.total)}` : ""}`,
-       extra.technician_remarks, `Sales: ${sales?.name ?? "—"} (${lead.lead_no})`, id]
+       extra.technician_remarks, `Sales: ${sales?.name ?? "—"} (${lead.lead_no})`, id, "Sales Lead"]
     )).rows[0];
     await c.query(
       `INSERT INTO jobsheet_updates (jobsheet_id, repair_status, device_status, remarks, technician_remarks, user_id)

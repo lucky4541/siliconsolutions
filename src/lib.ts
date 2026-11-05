@@ -251,3 +251,11 @@ export async function partSources(c?: Pick<pg.PoolClient, "query">) {
   const { rows } = await db.query("SELECT code, name, behaviour, ask_supplier, active FROM part_sources");
   return new Map<string, PartSource>(rows.map((r) => [r.code, r]));
 }
+
+/** Indian mobile numbers: exactly 10 digits. Old records keep their stored value if it isn't changed. */
+export function checkMobile(label: string, value: string, unchanged?: string | null, required = false) {
+  const v = (value ?? "").trim();
+  if (!v) { if (required) throw new HttpError(400, `${label} is required`); return; }
+  if (unchanged !== undefined && unchanged !== null && v === unchanged) return;
+  if (!/^\d{10}$/.test(v)) throw new HttpError(400, `${label} must be exactly 10 digits`);
+}
