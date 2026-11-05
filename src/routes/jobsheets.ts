@@ -398,9 +398,15 @@ jobsheetsRouter.delete("/:id", async (req, res) => {
  * Optional digital signatures: the customer's and the shop's (signed by the logged-in staff member).
  * Stored as small PNG data URLs and printed in the signature boxes of the job sheet.
  */
+// Web saves a PNG; the Android app saves a simple SVG of the pen strokes (checked strictly: only an ink path, nothing else).
+const SIG_SVG = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 [\d.]+ [\d.]+" width="[\d.]+" height="[\d.]+"><path d="[ML\d .-]+" fill="none" stroke="#[0-9a-fA-F]{6}" stroke-width="[\d.]+" stroke-linecap="round" stroke-linejoin="round"\/><\/svg>$/;
 const signatureSchema = z.object({
   who: z.enum(["customer", "shop"]),
-  image: z.string().max(400_000, "Signature image is too large").regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/, "Not a valid signature image"),
+  image: z.string().max(400_000, "Signature image is too large").refine((v) => {
+    if (/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(v)) return true;
+    const m = v.match(/^data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)$/);
+    return !!m && SIG_SVG.test(Buffer.from(m[1], "base64").toString("utf8"));
+  }, "Not a valid signature image"),
 });
 jobsheetsRouter.put("/:id/signature", async (req, res) => {
   const id = idParam(req);
