@@ -8,10 +8,10 @@ const name = z.string().trim().min(1, "required").max(200);
 
 export const brandsRouter = crudRouter({
   table: "brands",
-  schema: z.object({ name, manufacturer: str }),
+  schema: z.object({ name, manufacturer: str, device_types: z.array(z.string().trim().min(1).max(60)).max(20).default([]) }),
   searchCols: ["t.name", "t.manufacturer"],
   orderBy: "t.name",
-  select: "t.*, (SELECT count(*) FROM device_models m WHERE m.brand_id = t.id) AS model_count, ARRAY(SELECT DISTINCT m.device_type FROM device_models m WHERE m.brand_id = t.id AND m.device_type <> '') AS device_types",
+  select: "t.*, (SELECT count(*) FROM device_models m WHERE m.brand_id = t.id) AS model_count",
 });
 
 export const modelsRouter = crudRouter({

@@ -1034,3 +1034,46 @@ BEGIN
     INSERT INTO schema_upgrades (name) VALUES ('model_device_types');
   END IF;
 END $$;
+
+-- Device types per brand (a brand can have several: Samsung = Smart Phone + Tablet). The job sheet lists a brand only under its types.
+ALTER TABLE brands ADD COLUMN IF NOT EXISTS device_types text[] NOT NULL DEFAULT '{}';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'brand_device_types_v2') THEN
+    -- From past job sheets: a brand's main type, plus any other type with 15+ jobs, or 20%+ of its jobs with at least 2 jobs,
+    -- so one-off wrong entries (a laptop brand booked as "Smart Phone" by default) are ignored.
+    WITH usage AS (
+      SELECT b.id, j.device_type, count(*) AS n, sum(count(*)) OVER (PARTITION BY b.id) AS total,
+             row_number() OVER (PARTITION BY b.id ORDER BY count(*) DESC, (j.device_type = 'Smart Phone') DESC, j.device_type) AS rk
+      FROM brands b JOIN jobsheets j ON lower(trim(j.brand)) = lower(b.name) AND j.device_type <> ''
+      GROUP BY b.id, j.device_type
+    ), keep AS (
+      SELECT id, array_agg(device_type ORDER BY n DESC) AS types
+      FROM usage WHERE rk = 1 OR n >= 15 OR (n >= 2 AND n::numeric / total >= 0.2) GROUP BY id
+    )
+    UPDATE brands b SET device_types = k.types FROM keep k WHERE k.id = b.id AND b.device_types = '{}';
+    -- Models whose type doesn't fit their brand: use the brand's only type, or clear it.
+    UPDATE device_models m SET device_type = CASE WHEN cardinality(b.device_types) = 1 THEN b.device_types[1] ELSE '' END
+    FROM brands b WHERE b.id = m.brand_id AND m.device_type <> '' AND cardinality(b.device_types) > 0 AND NOT (m.device_type = ANY(b.device_types));
+    -- Untyped models of single-type brands take that type.
+    UPDATE device_models m SET device_type = b.device_types[1]
+    FROM brands b WHERE b.id = m.brand_id AND m.device_type = '' AND cardinality(b.device_types) = 1;
+    -- Brands never used on a job sheet: take the types of their models.
+    UPDATE brands b SET device_types = x.types
+    FROM (SELECT brand_id, array_agg(DISTINCT device_type) AS types FROM device_models WHERE device_type <> '' GROUP BY brand_id) x
+    WHERE x.brand_id = b.id AND b.device_types = '{}';
+    INSERT INTO schema_upgrades (name) VALUES ('brand_device_types_v2');
+  END IF;
+END $$;
+-- A model's device type is always one of its brand's types (adding a Samsung tablet model adds "Tablet" to Samsung).
+CREATE OR REPLACE FUNCTION device_model_type_to_brand() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.device_type <> '' THEN
+    UPDATE brands SET device_types = array_append(device_types, NEW.device_type)
+    WHERE id = NEW.brand_id AND NOT (NEW.device_type = ANY(device_types));
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS device_models_type_to_brand ON device_models;
+CREATE TRIGGER device_models_type_to_brand AFTER INSERT OR UPDATE OF device_type, brand_id ON device_models
+  FOR EACH ROW EXECUTE FUNCTION device_model_type_to_brand();

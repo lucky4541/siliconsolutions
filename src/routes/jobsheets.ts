@@ -171,7 +171,8 @@ jobsheetsRouter.post("/catalog", async (req, res) => {
     await c.query("SELECT pg_advisory_xact_lock(hashtext('catalog-quick-add'))");
     let brand = (await c.query("SELECT id, name FROM brands WHERE lower(name) = lower($1)", [d.brand])).rows[0];
     const brandCreated = !brand;
-    if (!brand) brand = (await c.query("INSERT INTO brands (name) VALUES ($1) RETURNING id, name", [d.brand])).rows[0];
+    if (!brand) brand = (await c.query("INSERT INTO brands (name, device_types) VALUES ($1, $2) RETURNING id, name", [d.brand, d.device_type ? [d.device_type] : []])).rows[0];
+    else if (d.device_type) await c.query("UPDATE brands SET device_types = array_append(device_types, $2) WHERE id = $1 AND NOT ($2 = ANY(device_types))", [brand.id, d.device_type]);
     let model = null, modelCreated = false;
     if (d.model) {
       model = (await c.query("SELECT id, name, device_type FROM device_models WHERE brand_id = $1 AND lower(name) = lower($2)", [brand.id, d.model])).rows[0];
