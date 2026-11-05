@@ -91,6 +91,8 @@ const settingSchemas: Record<string, z.ZodType> = {
     email: z.string().default(""), website: z.string().default(""), gstin: z.string().default(""), state: z.string().default(""),
     // Public address of this app (e.g. https://service.siliconmobiles.com) used in QR codes and customer links
     appUrl: z.string().trim().default("").refine((v) => !v || /^https?:\/\/[^\s]+$/.test(v), "must start with http:// or https://"),
+    // Google review link; printed as a QR code on service and sales invoices (empty = no QR)
+    reviewUrl: z.string().trim().default("").refine((v) => !v || /^https?:\/\/[^\s]+$/.test(v), "must start with http:// or https://"),
   }),
   tax: z.object({ gstRate: z.coerce.number().min(0).max(100) }),
   numbering: z.object({

@@ -1077,3 +1077,20 @@ END $$;
 DROP TRIGGER IF EXISTS device_models_type_to_brand ON device_models;
 CREATE TRIGGER device_models_type_to_brand AFTER INSERT OR UPDATE OF device_type, brand_id ON device_models
   FOR EACH ROW EXECUTE FUNCTION device_model_type_to_brand();
+
+-- Optional digital signatures on the job sheet (PNG data URLs), printed in the signature boxes.
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS customer_signature text;
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS customer_signed_at timestamptz;
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS shop_signature text;
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS shop_signed_by text NOT NULL DEFAULT '';
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS shop_signed_at timestamptz;
+
+-- Google review link for the QR code on invoices (set once; change it in Settings → Business details).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'company_review_url') THEN
+    UPDATE settings SET value = jsonb_set(value, '{reviewUrl}', '"https://share.google/rVH5j5JFd0UGOxHRl"')
+    WHERE key = 'company' AND COALESCE(value->>'reviewUrl', '') = '';
+    INSERT INTO schema_upgrades (name) VALUES ('company_review_url');
+  END IF;
+END $$;

@@ -394,6 +394,33 @@ jobsheetsRouter.delete("/:id", async (req, res) => {
   res.json({ ok: true });
 });
 
+/**
+ * Optional digital signatures: the customer's and the shop's (signed by the logged-in staff member).
+ * Stored as small PNG data URLs and printed in the signature boxes of the job sheet.
+ */
+const signatureSchema = z.object({
+  who: z.enum(["customer", "shop"]),
+  image: z.string().max(400_000, "Signature image is too large").regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/, "Not a valid signature image"),
+});
+jobsheetsRouter.put("/:id/signature", async (req, res) => {
+  const id = idParam(req);
+  const d = parse(signatureSchema, req.body);
+  const sql = d.who === "customer"
+    ? "UPDATE jobsheets SET customer_signature = $2, customer_signed_at = now(), updated_at = now() WHERE id = $1 RETURNING id"
+    : "UPDATE jobsheets SET shop_signature = $2, shop_signed_by = $3, shop_signed_at = now(), updated_at = now() WHERE id = $1 RETURNING id";
+  const { rows } = await query(sql, d.who === "customer" ? [id, d.image] : [id, d.image, req.user?.name ?? ""]);
+  if (!rows[0]) throw new HttpError(404, "Job sheet not found");
+  res.json({ ok: true });
+});
+jobsheetsRouter.post("/:id/signature/remove", async (req, res) => {
+  const id = idParam(req);
+  const who = z.enum(["customer", "shop"]).parse(req.body?.who);
+  await query(who === "customer"
+    ? "UPDATE jobsheets SET customer_signature = NULL, customer_signed_at = NULL WHERE id = $1"
+    : "UPDATE jobsheets SET shop_signature = NULL, shop_signed_by = '', shop_signed_at = NULL WHERE id = $1", [id]);
+  res.json({ ok: true });
+});
+
 /** Engineer's work: diagnosis, repair done, category, engineer, outsourcing, final amount. */
 jobsheetsRouter.put("/:id/engineer", async (req, res) => {
   const id = idParam(req);
