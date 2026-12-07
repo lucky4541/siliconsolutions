@@ -286,34 +286,168 @@ jobsheetsRouter.get("/:id", async (req, res) => {
   });
 });
 
+/** Insert one job sheet (with its customer, first timeline entry and optional internal note). Used by the form and the Excel import. */
+async function createJobsheet(c: Tx, data: JobIn, userId: number | null, receivedOn?: string | null) {
+  checkIdentifier(data);
+  checkMobile("Mobile number", data.phone, undefined, true);
+  checkMobile("Alternate number", data.alt_phone);
+  await checkCallType(c, data);
+  const customer_id = await upsertCustomer(c, {
+    title: data.title, name: data.customer_name, phone: data.phone, alt_phone: data.alt_phone,
+    email: data.email, address: data.address, state: data.state,
+  });
+  const jobsheet_no = await nextNumber("jobsheet", c);
+  const { internal_note, ...fields } = data;
+  // An imported job keeps the day it was received (time of day = now, so same-day jobs stay in order).
+  const row: Record<string, unknown> = { ...fields, customer_id, jobsheet_no };
+  const keys = Object.keys(row);
+  const values = keys.map((k) => row[k]);
+  const cols = [...keys], params = keys.map((_, i) => `$${i + 1}`);
+  if (receivedOn) { cols.push("created_at"); values.push(receivedOn); params.push(`($${values.length}::date + localtime)::timestamptz`); }
+  const { rows } = await c.query(`INSERT INTO jobsheets (${cols.join(",")}) VALUES (${params.join(",")}) RETURNING *`, values);
+  await c.query(
+    `INSERT INTO jobsheet_updates (jobsheet_id, repair_status, device_status, remarks, technician_remarks, user_id, created_at)
+     VALUES ($1, 1, 1, $2, $3, $4, $5)`,
+    [rows[0].id, data.remarks, data.technician_remarks, userId, rows[0].created_at]
+  );
+  if (internal_note) await c.query("INSERT INTO jobsheet_notes (jobsheet_id, user_id, body) VALUES ($1,$2,$3)", [rows[0].id, userId, internal_note]);
+  return rows[0];
+}
+
 jobsheetsRouter.post("/", async (req, res) => {
   const data = parse(jobsheetSchema, req.body);
-  const created = await tx(async (c) => {
-    checkIdentifier(data);
-    checkMobile("Mobile number", data.phone, undefined, true);
-    checkMobile("Alternate number", data.alt_phone);
-    await checkCallType(c, data);
-    const customer_id = await upsertCustomer(c, {
-      title: data.title, name: data.customer_name, phone: data.phone, alt_phone: data.alt_phone,
-      email: data.email, address: data.address, state: data.state,
-    });
-    const jobsheet_no = await nextNumber("jobsheet", c);
-    const { internal_note, ...fields } = data;
-    const row = { ...fields, customer_id, jobsheet_no };
-    const keys = Object.keys(row);
-    const { rows } = await c.query(
-      `INSERT INTO jobsheets (${keys.join(",")}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(",")}) RETURNING *`,
-      keys.map((k) => (row as Record<string, unknown>)[k])
-    );
-    await c.query(
-      `INSERT INTO jobsheet_updates (jobsheet_id, repair_status, device_status, remarks, technician_remarks, user_id)
-       VALUES ($1, 1, 1, $2, $3, $4)`,
-      [rows[0].id, data.remarks, data.technician_remarks, req.user?.id ?? null]
-    );
-    if (internal_note) await c.query("INSERT INTO jobsheet_notes (jobsheet_id, user_id, body) VALUES ($1,$2,$3)", [rows[0].id, req.user?.id ?? null, internal_note]);
-    return rows[0];
-  });
+  const created = await tx((c) => createJobsheet(c, data, req.user?.id ?? null));
   res.status(201).json(created);
+});
+
+// ───────── Excel import ─────────
+// The browser reads the sheet and sends one object per row (keys = the template's columns). With dry_run the server only
+// checks the rows and says what would happen; without it, every good row becomes a job sheet in one transaction.
+const IMPORT_SERVICE_TYPES = ["Walk-In", "Pickup", "On-Site", "Repeated"];
+const IMPORT_DEVICE_TYPES = ["Smart Phone", "Featured Phone", "Tablet", "Laptop", "Smart Watch", "Others"];
+const IMPORT_WARRANTY = ["No Warranty", "Manufacturer", "Service"];
+const importSchema = z.object({
+  file_name: z.string().trim().max(200).default(""),
+  dry_run: z.boolean().default(false),
+  rows: z.array(z.record(z.string(), z.unknown())).min(1, "The sheet has no rows").max(2000, "Import up to 2000 rows at a time"),
+});
+const cell = (v: unknown) => (v == null ? "" : String(v).trim());
+const key = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** Match a value to one of the allowed options, ignoring case, spaces and punctuation ("smartphone" → "Smart Phone"). */
+const pick = (v: string, options: readonly string[], aliases: Record<string, string> = {}) => {
+  if (!v) return "";
+  const k = key(v);
+  return options.find((o) => key(o) === k) ?? aliases[k] ?? null;
+};
+const list = (v: string) => v.split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+const tenDigits = (v: string) => { const d = v.replace(/\D/g, ""); return d.length === 12 && d.startsWith("91") ? d.slice(2) : d.length === 11 && d.startsWith("0") ? d.slice(1) : d; };
+
+jobsheetsRouter.post("/import", async (req, res) => {
+  const body = parse(importSchema, req.body);
+  const [partners, clients, brands] = await Promise.all([
+    query("SELECT id, partner_type, company_name, mobile FROM partners"),
+    query("SELECT id, client_name FROM clients"),
+    query("SELECT name FROM brands"),
+  ]);
+  const brandName = new Map(brands.rows.map((b) => [key(b.name), b.name as string]));
+  const seenImei = new Set<string>();
+  const imeis = body.rows.map((r) => cell(r.imei).replace(/\s/g, "")).filter(Boolean);
+  // A device that already has an unfinished job sheet is most likely a duplicate row.
+  const openJobs = new Map(
+    (await query(
+      `SELECT j.imei, j.jobsheet_no FROM jobsheets j
+       WHERE j.imei = ANY($1::text[]) AND COALESCE((SELECT u.repair_status FROM jobsheet_updates u WHERE u.jobsheet_id = j.id ORDER BY u.id DESC LIMIT 1), 1) NOT IN (5,6,7,9)
+         AND j.delivered_at IS NULL`,
+      [imeis]
+    )).rows.map((r) => [r.imei, r.jobsheet_no])
+  );
+
+  const checked = body.rows.map((raw, i) => {
+    const row = i + 2; // row 1 is the heading row
+    const g = (k: string) => cell(raw[k]);
+    const problems: string[] = [];
+    const call_type = pick(g("call_type"), CALL_TYPES, { walkin: "Direct Walk-In", direct: "Direct Walk-In", corporate: "Corporate Client", client: "Corporate Client", am: "Account Manager" }) || "Direct Walk-In";
+    if (call_type === null || call_type === "Sales Lead") problems.push(`"${g("call_type")}" is not a known way the job came in (use Direct Walk-In, Dealer, Freelancer, Account Manager or Corporate Client)`);
+    const ct = (call_type ?? "Direct Walk-In") as JobIn["call_type"];
+
+    let partner_id: number | null = null, client_id: number | null = null;
+    const partnerName = g("partner");
+    if (ct === "Dealer" || ct === "Freelancer" || ct === "Account Manager") {
+      if (!partnerName) problems.push(`Partner is required for ${ct} jobs`);
+      else {
+        const pk = key(partnerName), pm = tenDigits(partnerName);
+        const p = partners.rows.find((x) => x.partner_type === ct && (key(x.company_name) === pk || (pm.length === 10 && tenDigits(x.mobile ?? "") === pm)));
+        if (p) partner_id = p.id; else problems.push(`No ${ct.toLowerCase()} named "${partnerName}" (add them under Partners & clients first)`);
+      }
+    }
+    const clientName = g("client");
+    if (clientName && (ct === "Corporate Client" || ct === "Freelancer" || ct === "Account Manager")) {
+      const cl = clients.rows.find((x) => key(x.client_name) === key(clientName));
+      if (cl) client_id = cl.id; else problems.push(`No client named "${clientName}" (add it under Partners & clients first)`);
+    } else if (ct === "Corporate Client") problems.push("Client is required for Corporate Client jobs");
+
+    const service = pick(g("service_type"), IMPORT_SERVICE_TYPES, { walkin: "Walk-In", onsite: "On-Site", pickup: "Pickup", repeat: "Repeated" });
+    if (service === null) problems.push(`Service type "${g("service_type")}" is not one of ${IMPORT_SERVICE_TYPES.join(", ")}`);
+    const device = pick(g("device_type"), IMPORT_DEVICE_TYPES, { mobile: "Smart Phone", phone: "Smart Phone", smartphones: "Smart Phone", featurephone: "Featured Phone", watch: "Smart Watch", tab: "Tablet" });
+    if (device === null) problems.push(`Device type "${g("device_type")}" is not one of ${IMPORT_DEVICE_TYPES.join(", ")}`);
+    const warranty = pick(g("warranty_type"), IMPORT_WARRANTY, { no: "No Warranty", none: "No Warranty", nowarranty: "No Warranty", inwarranty: "Manufacturer", manufacturerwarranty: "Manufacturer", servicewarranty: "Service" });
+    if (warranty === null) problems.push(`Warranty "${g("warranty_type")}" is not one of ${IMPORT_WARRANTY.join(", ")}`);
+    const t = g("title").toLowerCase().replace(/[\s.]/g, "");
+    const title = ({ mr: "Mr.", mrs: "Mrs.", ms: "Ms.", miss: "Ms.", "m/s": "M/S.", messrs: "M/S." } as Record<string, string>)[t] ?? "";
+
+    const imei = g("imei").replace(/\s/g, "");
+    const identifier_type: JobIn["identifier_type"] = !imei || /^\d+$/.test(imei) ? "IMEI" : "Serial No";
+    const brandIn = g("brand");
+    const date = (k: string) => { const v = g(k); if (!v) return null; if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v; problems.push(`${k === "received_on" ? "Received date" : "Expected delivery"} "${v}" is not a date`); return null; };
+    const received_on = date("received_on");
+    if (received_on && received_on > new Date().toISOString().slice(0, 10)) problems.push("Received date is in the future");
+    const advance = g("advance_paid").replace(/[₹,\s]/g, "");
+    if (advance && !Number.isFinite(Number(advance))) problems.push(`Advance paid "${g("advance_paid")}" is not a number`);
+
+    const parsed = jobsheetSchema.safeParse({
+      title, customer_name: g("customer_name"), phone: tenDigits(g("phone")), alt_phone: tenDigits(g("alt_phone")),
+      email: g("email"), address: g("address"), state: g("state"),
+      service_type: service || (ct === "Direct Walk-In" ? "Walk-In" : "Pickup"), device_type: device || "Smart Phone",
+      brand: brandName.get(key(brandIn)) ?? brandIn, model: g("model"), imei, identifier_type,
+      warranty_type: warranty || "No Warranty", device_config: g("device_config"), device_color: g("device_color"),
+      estimated_cost: g("estimated_cost"), advance_paid: advance || 0, expected_delivery: date("expected_delivery"),
+      problems: list(g("problems")), symptoms: list(g("symptoms")), accessories: list(g("accessories")),
+      remarks: g("remarks"), reference: g("reference"), internal_note: g("internal_note") || undefined,
+      call_type: ct, partner_id, client_id,
+    });
+    if (!parsed.success) problems.push(...parsed.error.issues.map((x) => x.message));
+    const phone = tenDigits(g("phone")), alt = tenDigits(g("alt_phone"));
+    if (g("phone") && !/^\d{10}$/.test(phone)) problems.push(`Mobile number "${g("phone")}" must be 10 digits`);
+    if (alt && !/^\d{10}$/.test(alt)) problems.push(`Alternate number "${g("alt_phone")}" must be 10 digits`);
+    if (identifier_type === "IMEI" && imei && !/^\d{15}$/.test(imei)) problems.push(`IMEI "${imei}" must be exactly 15 digits (or put letters for a serial number)`);
+    const base = { row, customer_name: g("customer_name"), phone: g("phone"), device: [brandIn, g("model")].filter(Boolean).join(" "), imei };
+    if (problems.length || !parsed.success) return { ...base, status: "error" as const, message: problems.join("; ") };
+    if (imei && seenImei.has(imei)) return { ...base, status: "duplicate" as const, message: "Same IMEI / serial is repeated in this file" };
+    if (imei && openJobs.has(imei)) return { ...base, status: "duplicate" as const, message: `Already has an open job sheet (${openJobs.get(imei)})` };
+    if (imei) seenImei.add(imei);
+    const isNewBrand = !brandName.has(key(brandIn));
+    return { ...base, status: "ok" as const, message: isNewBrand ? `New brand "${brandIn}" (not in Brands & models yet)` : undefined, data: parsed.data, received_on };
+  });
+
+  const ok = checked.filter((c) => c.status === "ok");
+  const summary = { ok: ok.length, duplicate: checked.filter((c) => c.status === "duplicate").length, error: checked.filter((c) => c.status === "error").length };
+  const strip = checked.map(({ data, received_on, ...rest }: any) => rest);
+  if (body.dry_run) return res.json({ summary, rows: strip });
+  if (!ok.length) throw new HttpError(400, "Nothing to import: every row is a duplicate or has an error");
+
+  const created = await tx(async (c) => {
+    const out: { id: number; jobsheet_no: string }[] = [];
+    for (const r of ok) {
+      try {
+        const j = await createJobsheet(c, r.data!, req.user?.id ?? null, r.received_on);
+        out.push({ id: j.id, jobsheet_no: j.jobsheet_no });
+      } catch (e) {
+        throw new HttpError(400, `Row ${r.row}: ${(e as Error).message}. Nothing was imported.`);
+      }
+    }
+    return out;
+  });
+  res.status(201).json({ summary, created });
 });
 
 jobsheetsRouter.put("/:id", async (req, res) => {
