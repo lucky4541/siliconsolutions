@@ -93,6 +93,9 @@ const settingSchemas: Record<string, z.ZodType> = {
     appUrl: z.string().trim().default("").refine((v) => !v || /^https?:\/\/[^\s]+$/.test(v), "must start with http:// or https://"),
     // Google review link; printed as a QR code on service and sales invoices (empty = no QR)
     reviewUrl: z.string().trim().default("").refine((v) => !v || /^https?:\/\/[^\s]+$/.test(v), "must start with http:// or https://"),
+    // UPI ID + payee name; printed as a "Scan to pay" QR code on service and sales invoices (empty = no QR)
+    upiId: z.string().trim().default("").refine((v) => !v || /^[\w.\-]{2,256}@[a-zA-Z][\w.\-]{1,64}$/.test(v), "must look like name@bank (e.g. 9108563691@ybl)"),
+    upiName: z.string().trim().max(60).default(""),
   }),
   tax: z.object({ gstRate: z.coerce.number().min(0).max(100) }),
   numbering: z.object({

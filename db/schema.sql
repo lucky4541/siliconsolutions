@@ -1094,3 +1094,15 @@ BEGIN
     INSERT INTO schema_upgrades (name) VALUES ('company_review_url');
   END IF;
 END $$;
+
+-- New Google review link + UPI "scan to pay" QR on invoices (change both in Settings → Business details).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'company_review_url_v2_upi') THEN
+    UPDATE settings SET value = jsonb_set(value, '{reviewUrl}', '"https://g.page/r/CTeT5UOdZzrKEAE/review"')
+    WHERE key = 'company' AND COALESCE(value->>'reviewUrl', '') IN ('', 'https://share.google/rVH5j5JFd0UGOxHRl');
+    UPDATE settings SET value = value || '{"upiId":"9108563691@ybl","upiName":"Mr Shekar"}'::jsonb
+    WHERE key = 'company' AND COALESCE(value->>'upiId', '') = '';
+    INSERT INTO schema_upgrades (name) VALUES ('company_review_url_v2_upi');
+  END IF;
+END $$;
