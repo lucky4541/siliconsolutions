@@ -18,6 +18,8 @@ import { salesInvoicesRouter, serviceInvoicesRouter } from "./routes/invoices.js
 import { dovRouter } from "./routes/dov.js";
 import { settlementsRouter, technicianRouter, vendorRepairsRouter } from "./routes/operations.js";
 import { jobsheetsRouter } from "./routes/jobsheets.js";
+import { reviewsPublicRouter, reviewsRouter } from "./routes/google-reviews.js";
+import { startReviewScheduler } from "./google/sync.js";
 import { adjustmentsRouter, stockOutsRouter, inventoryCategoriesRouter, inventorySummaryRouter, ledgerRouter, productsRouter, purchasesRouter, sparePartsRouter } from "./routes/inventory.js";
 import { branchesRouter, clientsRouter, leadSourcesRouter, partnersRouter } from "./routes/b2b.js";
 import { billingServicesRouter, hsnRouter, paymentModesRouter, seriesRouter, unitsRouter, warrantiesRouter } from "./routes/billing.js";
@@ -34,6 +36,7 @@ app.get("/api/health", async (_req, res) => {
 });
 
 app.use("/api/auth", authRouter);
+app.use("/api/public/google-reviews", reviewsPublicRouter); // Google OAuth callback + Pub/Sub push
 app.use("/api/public", publicRouter);
 
 const api = express.Router();
@@ -88,6 +91,7 @@ api.use("/users", usersRouter);       // users.manage
 api.use("/roles", rolesRouter);       // users.manage
 api.use("/leads", need("leads.own", "leads.view_all", "quotations.manage"), leadsRouter);
 api.use("/notifications", notificationsRouter);
+api.use("/google-reviews", need("reviews.view"), reviewsRouter); // changes check reviews.manage per route
 app.use("/api", api);
 
 app.use("/api", (_req, res) => res.status(404).json({ error: "Not found" }));
@@ -112,4 +116,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 const port = Number(process.env.PORT) || 4000;
-app.listen(port, () => console.log(`API ready on http://localhost:${port}`));
+app.listen(port, () => {
+  console.log(`API ready on http://localhost:${port}`);
+  startReviewScheduler();
+});

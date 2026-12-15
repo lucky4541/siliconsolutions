@@ -19,6 +19,8 @@ export const PERMISSIONS = [
   { group: "Sales leads", key: "leads.own", label: "Sales person: create own leads, share quotations, approve deals" },
   { group: "Sales leads", key: "leads.view_all", label: "See all sales leads" },
   { group: "Sales leads", key: "quotations.manage", label: "Prepare quotations and convert leads to job sheets" },
+  { group: "Google reviews", key: "reviews.view", label: "See Google reviews and get review / removal alerts" },
+  { group: "Google reviews", key: "reviews.manage", label: "Connect Google, choose locations, sync, reply and acknowledge alerts" },
   { group: "Admin", key: "reports.view", label: "Reports and sales commissions" },
   { group: "Admin", key: "catalog.manage", label: "Edit brands, models, problems and symptoms" },
   { group: "Admin", key: "settings.manage", label: "Change business settings, GST, numbering, terms and billing masters" },

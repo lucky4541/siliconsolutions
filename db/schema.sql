@@ -1106,3 +1106,168 @@ BEGIN
     INSERT INTO schema_upgrades (name) VALUES ('company_review_url_v2_upi');
   END IF;
 END $$;
+
+-- ═════════ Google Reviews Monitoring ═════════
+-- A connected Google login (OAuth). Tokens are stored encrypted (AES-256-GCM, key from GOOGLE_TOKEN_KEY).
+CREATE TABLE IF NOT EXISTS google_accounts (
+  id                serial PRIMARY KEY,
+  email             text NOT NULL UNIQUE,
+  display_name      text NOT NULL DEFAULT '',
+  refresh_token_enc text NOT NULL DEFAULT '',
+  access_token_enc  text NOT NULL DEFAULT '',
+  token_expires_at  timestamptz,
+  scope             text NOT NULL DEFAULT '',
+  status            text NOT NULL DEFAULT 'connected' CHECK (status IN ('connected','disconnected','revoked','error')),
+  is_mock           boolean NOT NULL DEFAULT false,
+  last_error        text NOT NULL DEFAULT '',
+  connected_by      integer REFERENCES users(id) ON DELETE SET NULL,
+  connected_at      timestamptz NOT NULL DEFAULT now(),
+  disconnected_at   timestamptz
+);
+
+-- A Google Business Profile location the login can manage. Only "monitored" locations are synced.
+CREATE TABLE IF NOT EXISTS google_locations (
+  id                    serial PRIMARY KEY,
+  account_id            integer NOT NULL REFERENCES google_accounts(id) ON DELETE CASCADE,
+  business_account      text NOT NULL,            -- accounts/123
+  business_account_name text NOT NULL DEFAULT '',
+  google_location_id    text NOT NULL UNIQUE,     -- locations/456
+  title                 text NOT NULL DEFAULT '',
+  address               text NOT NULL DEFAULT '',
+  maps_uri              text NOT NULL DEFAULT '',
+  review_uri            text NOT NULL DEFAULT '',
+  monitored             boolean NOT NULL DEFAULT false,
+  available             boolean NOT NULL DEFAULT true, -- false when the login can no longer see it
+  google_review_count   integer,
+  google_average_rating numeric(3,2),
+  last_sync_at          timestamptz,
+  last_sync_status      text NOT NULL DEFAULT '',
+  last_complete_sync_at timestamptz,
+  next_sync_at          timestamptz,
+  sync_started_at       timestamptz,               -- lock: a sync is running
+  created_at            timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS google_reviews (
+  id                         serial PRIMARY KEY,
+  location_id                integer NOT NULL REFERENCES google_locations(id) ON DELETE RESTRICT,
+  google_location_id         text NOT NULL,
+  google_review_id           text NOT NULL,
+  google_review_name         text NOT NULL DEFAULT '',  -- accounts/../locations/../reviews/..
+  customer_name              text NOT NULL DEFAULT '',
+  customer_photo             text NOT NULL DEFAULT '',
+  is_anonymous               boolean NOT NULL DEFAULT false,
+  star_rating                smallint NOT NULL CHECK (star_rating BETWEEN 1 AND 5),
+  review_comment             text NOT NULL DEFAULT '',
+  review_create_time         timestamptz,
+  google_update_time         timestamptz,
+  reply_comment              text NOT NULL DEFAULT '',
+  reply_update_time          timestamptz,
+  first_seen_at              timestamptz NOT NULL DEFAULT now(),
+  last_seen_at               timestamptz NOT NULL DEFAULT now(),
+  review_status              text NOT NULL DEFAULT 'ACTIVE' CHECK (review_status IN ('ACTIVE','POTENTIALLY_REMOVED','REMOVAL_CONFIRMED','RESTORED')),
+  first_missing_at           timestamptz,
+  last_missing_check_at      timestamptz,
+  removal_confirmed_at       timestamptz,
+  removal_verification_count integer NOT NULL DEFAULT 0,
+  alert_acknowledged_at      timestamptz,
+  acknowledged_by            integer REFERENCES users(id) ON DELETE SET NULL,
+  restored_at                timestamptz,
+  new_seen_at                timestamptz,      -- NULL = still counted as a "new review"
+  updated_at                 timestamptz,      -- last time the customer changed rating/text or the reply changed
+  update_seen_at             timestamptz,      -- NULL while updated_at is set = still counted as "updated"
+  initial_import             boolean NOT NULL DEFAULT false, -- loaded by the first sync of the location (not a "new" review)
+  created_at                 timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (google_location_id, google_review_id)
+);
+ALTER TABLE google_reviews ADD COLUMN IF NOT EXISTS initial_import boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS google_reviews_location_idx ON google_reviews (location_id, review_status);
+CREATE INDEX IF NOT EXISTS google_reviews_status_idx ON google_reviews (review_status, alert_acknowledged_at);
+CREATE INDEX IF NOT EXISTS google_reviews_created_idx ON google_reviews (review_create_time DESC);
+
+-- Every earlier version of a review (rating/text edited by the customer, reply added/changed/removed).
+CREATE TABLE IF NOT EXISTS google_review_history (
+  id                 serial PRIMARY KEY,
+  review_id          integer NOT NULL REFERENCES google_reviews(id) ON DELETE CASCADE,
+  change_type        text NOT NULL,             -- content | rating | reply_added | reply_changed | reply_removed
+  star_rating        smallint,
+  review_comment     text NOT NULL DEFAULT '',
+  reply_comment      text NOT NULL DEFAULT '',
+  google_update_time timestamptz,
+  recorded_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS google_review_history_idx ON google_review_history (review_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS google_sync_logs (
+  id              serial PRIMARY KEY,
+  location_id     integer REFERENCES google_locations(id) ON DELETE CASCADE,
+  account_id      integer REFERENCES google_accounts(id) ON DELETE CASCADE,
+  trigger         text NOT NULL DEFAULT 'schedule',   -- schedule | manual | pubsub | verify
+  status          text NOT NULL DEFAULT 'running',    -- running | success | partial | failed | skipped
+  complete        boolean NOT NULL DEFAULT false,      -- every page fetched and the counts add up
+  removal_checked boolean NOT NULL DEFAULT false,
+  pages           integer NOT NULL DEFAULT 0,
+  fetched         integer NOT NULL DEFAULT 0,
+  google_total    integer,
+  new_count       integer NOT NULL DEFAULT 0,
+  updated_count   integer NOT NULL DEFAULT 0,
+  missing_count   integer NOT NULL DEFAULT 0,
+  confirmed_count integer NOT NULL DEFAULT 0,
+  restored_count  integer NOT NULL DEFAULT 0,
+  attempts        integer NOT NULL DEFAULT 0,
+  message         text NOT NULL DEFAULT '',
+  started_at      timestamptz NOT NULL DEFAULT now(),
+  finished_at     timestamptz
+);
+CREATE INDEX IF NOT EXISTS google_sync_logs_idx ON google_sync_logs (started_at DESC);
+
+-- Removal / restoration history. Never deleted.
+CREATE TABLE IF NOT EXISTS review_removal_events (
+  id          serial PRIMARY KEY,
+  review_id   integer NOT NULL REFERENCES google_reviews(id) ON DELETE CASCADE,
+  event_type  text NOT NULL CHECK (event_type IN ('POTENTIALLY_REMOVED','STILL_MISSING','REMOVAL_CONFIRMED','REAPPEARED','RESTORED','ACKNOWLEDGED')),
+  sync_log_id integer REFERENCES google_sync_logs(id) ON DELETE SET NULL,
+  user_id     integer REFERENCES users(id) ON DELETE SET NULL,
+  note        text NOT NULL DEFAULT '',
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS review_removal_events_idx ON review_removal_events (review_id, created_at);
+CREATE INDEX IF NOT EXISTS review_removal_events_type_idx ON review_removal_events (event_type, created_at);
+
+-- Pub/Sub message ids already handled (Google can deliver the same message more than once).
+CREATE TABLE IF NOT EXISTS google_pubsub_messages (
+  message_id  text PRIMARY KEY,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  type        text NOT NULL DEFAULT '',
+  location    text NOT NULL DEFAULT ''
+);
+
+-- Development only (GOOGLE_REVIEWS_MOCK=1): what the fake Google returns.
+CREATE TABLE IF NOT EXISTS google_mock_reviews (
+  id                 serial PRIMARY KEY,
+  google_location_id text NOT NULL,
+  review_id          text NOT NULL,
+  reviewer           text NOT NULL DEFAULT '',
+  star_rating        smallint NOT NULL DEFAULT 5,
+  comment            text NOT NULL DEFAULT '',
+  reply              text NOT NULL DEFAULT '',
+  create_time        timestamptz NOT NULL DEFAULT now(),
+  update_time        timestamptz NOT NULL DEFAULT now(),
+  reply_time         timestamptz,
+  visible            boolean NOT NULL DEFAULT true,
+  UNIQUE (google_location_id, review_id)
+);
+
+INSERT INTO settings (key, value) VALUES
+  ('google_reviews', '{"confirmAfter": 2, "minMinutesBetweenChecks": 10, "syncMinutes": 20, "negativeMax": 2, "maxMissingPercent": 50, "notifyNew": true}')
+ON CONFLICT (key) DO NOTHING;
+
+-- Who can see reviews / acknowledge alerts: given to roles that see reports (admins); super admin has everything.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'google_reviews_permissions') THEN
+    UPDATE roles SET permissions = permissions || ARRAY['reviews.view','reviews.manage']
+    WHERE 'reports.view' = ANY(permissions) AND NOT ('reviews.view' = ANY(permissions));
+    INSERT INTO schema_upgrades (name) VALUES ('google_reviews_permissions');
+  END IF;
+END $$;
