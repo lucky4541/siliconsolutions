@@ -81,6 +81,35 @@ publicRouter.post("/quote/:token/decision", async (req, res) => {
 });
 
 // ───────── Repair tracking for the customer (QR code on the job sheet) ─────────
+// ───────── "Track your repair" on the website: job sheet number + mobile number → tracking link ─────────
+// Both must match, so nobody can look up someone else's repair. Limited per IP to stop guessing.
+const lookupHits = new Map<string, number[]>();
+publicRouter.post("/track-lookup", async (req, res) => {
+  const ip = req.ip ?? "unknown"; // "trust proxy" is on, so this is the real client address behind Render's proxy
+  const now = Date.now();
+  const recent = (lookupHits.get(ip) ?? []).filter((t) => now - t < 10 * 60_000);
+  if (recent.length >= 15) throw new HttpError(429, "Too many attempts. Please wait 10 minutes or call us.");
+  recent.push(now);
+  lookupHits.set(ip, recent);
+  if (lookupHits.size > 5000) for (const [k, v] of lookupHits) if (!v.some((t) => now - t < 10 * 60_000)) lookupHits.delete(k);
+
+  const body = parse(z.object({ jobsheet_no: z.string().trim().min(1, "Enter your job sheet number").max(40), phone: z.string().trim().max(20) }), req.body);
+  const phone = body.phone.replace(/\D/g, "").slice(-10);
+  if (!/^\d{10}$/.test(phone)) throw new HttpError(400, "Enter the 10-digit mobile number given at the shop");
+  const no = body.jobsheet_no.toUpperCase().replace(/\s+/g, "");
+  const digits = no.replace(/\D/g, "").replace(/^0+/, "");
+  // Accept the full number (SS/SER/0007881) or just its digits (7881).
+  const { rows } = await query(
+    `SELECT track_token FROM jobsheets
+     WHERE (upper(replace(jobsheet_no, ' ', '')) = $1 OR ($2 <> '' AND jobsheet_no ~ ('(^|[^0-9])0*' || $2 || '$')))
+       AND (right(regexp_replace(phone, '\\D', '', 'g'), 10) = $3 OR right(regexp_replace(COALESCE(alt_phone, ''), '\\D', '', 'g'), 10) = $3)
+     ORDER BY created_at DESC LIMIT 1`,
+    [no, digits, phone]
+  );
+  if (!rows[0]) throw new HttpError(404, "We couldn't find a repair with that job sheet number and mobile number. Check both, or call us.");
+  res.json({ token: rows[0].track_token });
+});
+
 publicRouter.get("/track/:token", async (req, res) => {
   const token = req.params.token;
   if (!/^[a-f0-9]{24,64}$/.test(token)) throw new HttpError(404, "This tracking link isn't valid");
