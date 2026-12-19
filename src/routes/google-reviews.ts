@@ -17,8 +17,10 @@ const ACTIVE = "('ACTIVE','RESTORED')";
 const apiBase = (req: Request) => `${req.protocol}://${req.get("host")}`;
 
 // ───────── counts for the sidebar badges + dashboard alert (polled) ─────────
-reviewsRouter.get("/summary", async (_req, res) => {
+reviewsRouter.get("/summary", async (req, res) => {
   const pol = await policy();
+  // Optional ?location_id= scopes every count to one location (used by the per-location dashboard).
+  const loc = Number(req.query.location_id) > 0 ? Number(req.query.location_id) : null;
   const { rows } = await query(
     `SELECT
        count(*) FILTER (WHERE review_status IN ${ACTIVE})::int AS active,
@@ -32,15 +34,16 @@ reviewsRouter.get("/summary", async (_req, res) => {
        count(*) FILTER (WHERE review_status = 'REMOVAL_CONFIRMED')::int AS removed,
        count(*) FILTER (WHERE review_status = 'REMOVAL_CONFIRMED' AND alert_acknowledged_at IS NULL)::int AS removed_alerts,
        count(*) FILTER (WHERE review_status = 'RESTORED')::int AS restored
-     FROM google_reviews`,
-    [pol.negativeMax]
+     FROM google_reviews WHERE ($2::int IS NULL OR location_id = $2)`,
+    [pol.negativeMax, loc]
   );
   const { rows: st } = await query(
     `SELECT (SELECT count(*) FROM google_accounts WHERE status = 'connected')::int AS connected,
             (SELECT count(*) FROM google_accounts WHERE status = 'revoked')::int AS revoked,
-            (SELECT count(*) FROM google_locations WHERE monitored)::int AS monitored,
-            (SELECT max(last_sync_at) FROM google_locations WHERE monitored) AS last_sync_at,
-            (SELECT count(*) FROM google_locations WHERE monitored AND last_sync_status = 'failed')::int AS failing`
+            (SELECT count(*) FROM google_locations WHERE monitored AND ($1::int IS NULL OR id = $1))::int AS monitored,
+            (SELECT max(last_sync_at) FROM google_locations WHERE monitored AND ($1::int IS NULL OR id = $1)) AS last_sync_at,
+            (SELECT count(*) FROM google_locations WHERE monitored AND last_sync_status = 'failed' AND ($1::int IS NULL OR id = $1))::int AS failing`,
+    [loc]
   );
   res.json({ ...rows[0], ...st[0], negativeMax: pol.negativeMax });
 });
