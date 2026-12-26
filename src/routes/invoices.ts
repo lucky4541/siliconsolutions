@@ -235,7 +235,9 @@ function invoiceRouter(k: Kind) {
     const join = k === SERVICE ? ", (SELECT jobsheet_no FROM jobsheets j WHERE j.id = i.jobsheet_id) AS jobsheet_no" : "";
     const inv = await query(`SELECT i.*, s.name AS series_name ${join} FROM ${k.table} i LEFT JOIN invoice_series s ON s.id = i.series_id WHERE i.id = $1`, [id]);
     if (!inv.rows[0]) throw new HttpError(404, "Invoice not found");
-    const items = await query(`SELECT *, ${k.ref} AS ref_id FROM ${k.items} WHERE invoice_id = $1 ORDER BY id`, [id]);
+    // Service charges always come last (on screen and in print), whatever order they were added in.
+    const items = await query(`SELECT *, ${k.ref} AS ref_id FROM ${k.items} WHERE invoice_id = $1
+                               ORDER BY (name ~* '^\\s*service\\s*charge'), id`, [id]);
     res.json({ ...inv.rows[0], items: items.rows, can_edit: !inv.rows[0].locked || can(req, "invoices.unlock") });
   });
 

@@ -1271,3 +1271,35 @@ BEGIN
     INSERT INTO schema_upgrades (name) VALUES ('google_reviews_permissions');
   END IF;
 END $$;
+
+-- Brand portal the job is also registered on (Nothing / HMD / Others / Silicon) and its job number there; searchable.
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS booked_in text NOT NULL DEFAULT '';
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS ref_jobsheet_no text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS jobsheets_ref_no_idx ON jobsheets (lower(ref_jobsheet_no)) WHERE ref_jobsheet_no <> '';
+
+DO $$
+BEGIN
+  -- Imported service invoices got the import day as their invoice date; use the day they were really made.
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'service_invoice_dates_fix') THEN
+    UPDATE service_invoices SET invoice_date = (created_at AT TIME ZONE 'Asia/Kolkata')::date
+    WHERE invoice_date > (created_at AT TIME ZONE 'Asia/Kolkata')::date;
+    INSERT INTO schema_upgrades (name) VALUES ('service_invoice_dates_fix');
+  END IF;
+  -- Models learned as "Others" from job sheets booked with the wrong type: phones, laptops and watches by their names.
+  IF NOT EXISTS (SELECT 1 FROM schema_upgrades WHERE name = 'model_types_from_names') THEN
+    UPDATE device_models SET device_type = 'Smart Watch'
+    WHERE device_type = 'Others' AND name ~* '\mwatch\M';
+    UPDATE device_models SET device_type = 'Laptop'
+    WHERE device_type = 'Others' AND name ~* '(latitude|inspiron|vostro|thinkpad|ideapad|thinkbook|pavilion|vivobook|zenbook|aspire|travelmate|extensa|macbook|elitebook|probook|chromebook|legion|victus|\mxps\M|\menvy\M|\momen\M|\mnitro\M)';
+    UPDATE device_models m SET device_type = 'Smart Phone'
+    FROM brands b
+    WHERE b.id = m.brand_id AND m.device_type = 'Others' AND 'Smart Phone' = ANY(b.device_types)
+      AND m.name !~* '(bud|\mear|pod|neck|head|phones?\s*\(?pro|watch|power|bank|adapter|charger|cable|speaker|kindle|pen ?drive|card|dongle|router|shredder|hdd|ssd|stove|fryer|stand|tws|band|bluetooth|earphone|mouse|keyboard|monitor|printer|camera|trimmer)'
+      AND m.name ~* '(galaxy|redmi|poco|iphone|pixel|nord|\mmoto|vivo|oppo|realme|narzo|\mnokia|\mphone\s*\(|^\s*[a-z]?\s*\d{1,3}\s*[a-z]?\s*(pro|plus|ultra|lite|5g|neo|\+)?\s*$|\m5g\M)';
+    INSERT INTO schema_upgrades (name) VALUES ('model_types_from_names');
+  END IF;
+END $$;
+-- Name of the portal when "Booked in" is Others. "Silicon" is no longer an option (it meant not booked elsewhere).
+ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS booked_in_name text NOT NULL DEFAULT '';
+UPDATE jobsheets SET booked_in = '' WHERE booked_in = 'Silicon';
+UPDATE jobsheets SET ref_jobsheet_no = '' WHERE booked_in = '' AND ref_jobsheet_no <> '';

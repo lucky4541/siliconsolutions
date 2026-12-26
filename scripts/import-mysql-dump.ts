@@ -3,9 +3,11 @@
  *
  *   npm run db:import -- path/to/u548760632_latestservice.sql [--reset]
  *
- * --reset empties all tables first (use when re-running).
+ * --reset deletes ALL business data first (job sheets, invoices, customers, users, partners, clients, stock, DOA,
+ *         Google reviews…) and keeps the setup (company settings, roles, payment modes, units, warranties, numbering).
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type pg from "pg";
 import { pool } from "../src/db.js";
 import { parseMysqlDump, type Row } from "./mysql-dump-parser.js";
@@ -66,6 +68,17 @@ const TABLES = [
   "spare_parts", "products", "enquiries", "customers", "users",
 ];
 
+/** Data created in the new admin that has no legacy source: emptied by --reset, not re-imported. */
+const WIPE_ONLY = [
+  "partner_settlement_items", "partner_settlements", "vendor_repair_payments", "vendor_repairs",
+  "purchase_items", "purchases", "stock_out_items", "stock_outs", "stock_adjustment_items", "stock_adjustments", "stock_movements",
+  "jobsheet_parts", "jobsheet_notes", "dov_import_batches", "client_branches", "clients", "partners",
+  "review_removal_events", "google_review_history", "google_reviews", "google_sync_logs", "google_locations", "google_accounts",
+  "google_pubsub_messages", "google_mock_reviews",
+];
+/** One-time data upgrades in schema.sql that must run again on freshly imported rows (brand / model device types). */
+const REDO_UPGRADES = ["model_device_types", "brand_device_types_v2", "model_types_from_names"];
+
 if (!existsSync(file)) {
   console.error(`✖ File not found: ${file}\n  Give the path to the .sql file you exported from phpMyAdmin.`);
   process.exit(1);
@@ -101,7 +114,14 @@ try {
 
   const { rows: existing } = await client.query("SELECT count(*)::int AS c FROM jobsheets");
   if (existing[0].c > 0 && !reset) throw new Error("Target database already has data. Re-run with --reset to replace it.");
-  if (reset) await client.query(`TRUNCATE ${TABLES.join(",")} RESTART IDENTITY CASCADE`);
+  if (reset) {
+    // Only tables that exist in this database (an older schema may not have every module yet).
+    const { rows: present } = await client.query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)", [[...TABLES, ...WIPE_ONLY]]);
+    const names = new Set(present.map((r) => r.tablename as string));
+    const wipe = [...TABLES, ...WIPE_ONLY].filter((t) => names.has(t));
+    await client.query(`TRUNCATE ${wipe.join(",")} RESTART IDENTITY CASCADE`);
+    report["tables emptied"] = wipe.length;
+  }
 
   // ── users (legacy MD5 hashes; upgraded to bcrypt on first login)
   const superAdmin = (await client.query("SELECT id FROM roles WHERE key = 'super_admin'")).rows[0]?.id ?? null;
@@ -207,12 +227,13 @@ try {
     return [x.sid, no, jsId(x.jobsheet_id), cust(x.phone_no), s(x.cc_title), s(x.ccname), s(x.phone_no), s(x.email), s(x.ccadress), s(x.ccastate),
       s(x.imei), s(x.brand), s(x.model), s(x.swap_imei_status).toLowerCase() === "yes", s(x.swap_imei), s(x.ser_serial_no), warranty(x.ser_warrenty),
       0 /* legacy service_charge was already included in item prices; storing it would double-count */, n(x.ser_discount), n(x.sub_total), n(x.sercsgt), n(x.sersgst), n(x.ser_igst), n(x.sertgst), n(x.total),
-      s(x.ser_paymentmethod), paid(x.ser_payment_status), s(x.serinv_mail_option) === "yes", ts(x.created_date) ?? new Date()];
+      s(x.ser_paymentmethod), paid(x.ser_payment_status), s(x.serinv_mail_option) === "yes", ts(x.created_date) ?? new Date(),
+      d(x.created_date) ?? new Date()];
   });
   report.service_invoices = await insertMany(client, "service_invoices", [
     "id", "invoice_no", "jobsheet_id", "customer_id", "title", "customer_name", "phone", "email", "address", "state", "imei", "brand", "model",
     "swap_given", "swap_imei", "serial_no", "warranty", "service_charge", "discount", "subtotal", "cgst", "sgst", "igst", "total_gst", "total",
-    "payment_method", "payment_status", "email_sent", "created_at"], svcRows);
+    "payment_method", "payment_status", "email_sent", "created_at", "invoice_date"], svcRows);
   const svcIds = new Set(svc.map((x) => n(x.sid)));
   const svcItems = T("service_invoice_products").filter((x) => svcIds.has(n(x.sid)));
   report.service_invoice_items = await insertMany(client, "service_invoice_items",
@@ -268,6 +289,12 @@ try {
   for (const t of TABLES) {
     await client.query(`SELECT setval(pg_get_serial_sequence('${t}','id'), COALESCE((SELECT max(id) FROM ${t}), 0) + 1, false)`);
   }
+
+  // ── re-run the device-type sorting of brands and models on the imported rows (same transaction)
+  await client.query("DELETE FROM schema_upgrades WHERE name = ANY($1)", [REDO_UPGRADES]);
+  await client.query(readFileSync(fileURLToPath(new URL("../db/schema.sql", import.meta.url)), "utf8"));
+  const { rows: typed } = await client.query("SELECT count(*) FILTER (WHERE cardinality(device_types) > 0)::int AS b FROM brands");
+  report["brands with device types"] = typed[0].b;
 
   await client.query("COMMIT");
   console.log("\n✔ Import finished\n");

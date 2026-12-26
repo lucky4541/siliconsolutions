@@ -19,9 +19,38 @@ export const customersRouter = crudRouter({
 });
 
 // Look up by phone (used by the job sheet / invoice forms to auto-fill)
+// Matches on the last 10 digits of the mobile or alternate number, so "+91 98450…" and "98450…" are the same customer.
+// Also returns the devices this number has brought in before (newest first), so the job sheet form can fill one.
 customersRouter.get("/lookup/:phone", async (req, res) => {
-  const { rows } = await query("SELECT * FROM customers WHERE phone = $1 ORDER BY id LIMIT 1", [req.params.phone.trim()]);
-  res.json(rows[0] ?? null);
+  const ten = req.params.phone.replace(/\D/g, "").slice(-10);
+  if (ten.length !== 10) return void res.json(null);
+  const last10 = (col: string) => `right(regexp_replace(${col}, '\\D', '', 'g'), 10)`;
+  const c = await query(
+    `SELECT * FROM customers WHERE ${last10("phone")} = $1 OR ${last10("alt_phone")} = $1
+     ORDER BY (${last10("phone")} = $1) DESC, id LIMIT 1`, [ten]);
+  const devices = await query(
+    `SELECT DISTINCT ON (key) key, device_type, brand, model, imei, identifier_type, device_config, device_color,
+            jobsheet_no, created_at, times,
+            customer_name, title, alt_phone, email, address, state
+     FROM (
+       SELECT j.*, COALESCE(NULLIF(lower(trim(j.imei)), ''), lower(trim(j.brand)) || '|' || lower(trim(j.model))) AS key,
+              count(*) OVER (PARTITION BY COALESCE(NULLIF(lower(trim(j.imei)), ''), lower(trim(j.brand)) || '|' || lower(trim(j.model)))) AS times
+       FROM jobsheets j
+       WHERE (${last10("j.phone")} = $1 OR ${last10("j.alt_phone")} = $1) AND trim(j.brand) <> ''
+     ) x
+     ORDER BY key, created_at DESC`, [ten]);
+  const rows = devices.rows.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at)).slice(0, 200);
+  const latest = rows[0];
+  // No customer record (older job sheets only): use the details from the latest job sheet.
+  const customer = c.rows[0] ?? (latest ? {
+    name: latest.customer_name, title: latest.title, phone: ten, alt_phone: latest.alt_phone, email: latest.email,
+    address: latest.address, state: latest.state,
+  } : null);
+  if (!customer) return void res.json(null);
+  res.json({
+    ...customer,
+    devices: rows.map(({ key: _k, customer_name: _n, title: _t, alt_phone: _a, email: _e, address: _ad, state: _s, ...d }) => d),
+  });
 });
 
 // Full profile with history

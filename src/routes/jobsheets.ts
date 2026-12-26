@@ -15,6 +15,8 @@ import { HttpError, Where, checkMobile, idParam, money, nextNumber, optDate, pag
 
 const strList = z.array(z.string().trim()).default([]);
 const CALL_TYPES = ["Direct Walk-In", "Dealer", "Freelancer", "Account Manager", "Corporate Client", "Sales Lead"] as const;
+/** Where else the job is registered (brand service portals) — its job number there goes in ref_jobsheet_no. */
+const BOOKED_IN = ["Nothing", "HMD", "Others"] as const;
 
 const jobsheetSchema = z.object({
   title: str,
@@ -40,7 +42,16 @@ const jobsheetSchema = z.object({
   partner_id: z.coerce.number().int().positive().nullable().optional(),
   client_id: z.coerce.number().int().positive().nullable().optional(),
   client_branch_id: z.coerce.number().int().positive().nullable().optional(),
+  booked_in: z.union([z.enum(BOOKED_IN), z.literal("")]).default(""),
+  booked_in_name: z.string().trim().max(60, "Brand / partner name is too long").default(""),
+  ref_jobsheet_no: z.string().trim().max(60, "Reference job no. is too long").default(""),
 });
+/** Not booked anywhere → no portal name or reference. A portal name only goes with "Others". */
+function normBooked<T extends { booked_in: string; booked_in_name: string; ref_jobsheet_no: string }>(j: T): T {
+  if (!j.booked_in) return { ...j, booked_in_name: "", ref_jobsheet_no: "" };
+  if (j.booked_in === "Others" && !j.booked_in_name) throw new HttpError(400, "Enter the brand or partner for “Others” under Booked in");
+  return j.booked_in === "Others" ? j : { ...j, booked_in_name: "" };
+}
 type JobIn = z.infer<typeof jobsheetSchema>;
 
 /** IMEI: digits only, 15 long. Serial number: any text. */
@@ -122,9 +133,9 @@ jobsheetsRouter.get("/", async (req, res) => {
   const search = String(q.search ?? "").trim();
   if (search) {
     const p = `%${search}%`;
-    w.add(`(j.jobsheet_no ILIKE ? OR j.customer_name ILIKE ? OR j.phone ILIKE ? OR j.imei ILIKE ? OR j.model ILIKE ?
+    w.add(`(j.jobsheet_no ILIKE ? OR j.ref_jobsheet_no ILIKE ? OR j.customer_name ILIKE ? OR j.phone ILIKE ? OR j.imei ILIKE ? OR j.model ILIKE ?
             OR EXISTS (SELECT 1 FROM partners pa WHERE pa.id = j.partner_id AND pa.company_name ILIKE ?)
-            OR EXISTS (SELECT 1 FROM clients cl WHERE cl.id = j.client_id AND cl.client_name ILIKE ?))`, p, p, p, p, p, p, p);
+            OR EXISTS (SELECT 1 FROM clients cl WHERE cl.id = j.client_id AND cl.client_name ILIKE ?))`, p, p, p, p, p, p, p, p);
   }
   if (q.repair_status) w.add("j.repair_status = ANY(?::smallint[])", String(q.repair_status).split(",").map(Number));
   if (q.call_type) w.add("j.call_type = ?", String(q.call_type));
@@ -134,6 +145,7 @@ jobsheetsRouter.get("/", async (req, res) => {
   else if (q.device_status) w.add("j.device_status = ?", Number(q.device_status));
   if (q.invoiced === "1" || q.invoiced === "0") w.add("j.invoiced = ?", q.invoiced === "1");
   if (q.brand) w.add("j.brand = ?", String(q.brand));
+  if (q.booked_in) w.add("j.booked_in = ?", String(q.booked_in));
   if (q.from) w.add("j.created_at >= ?::date", String(q.from));
   if (q.to) w.add("j.created_at < (?::date + 1)", String(q.to));
   if (q.ready === "1") w.add("j.device_status = 1 AND j.ready_for_handover");
@@ -143,7 +155,7 @@ jobsheetsRouter.get("/", async (req, res) => {
   const [{ rows }, count] = await Promise.all([
     query(`SELECT j.id, j.jobsheet_no, j.title, j.customer_name, j.phone, j.device_type, j.brand, j.model, j.imei,
                   j.repair_status, j.device_status, j.ready_for_handover, j.invoiced, j.expected_delivery, j.estimated_cost, j.created_at,
-                  j.call_type, (SELECT company_name FROM partners pa WHERE pa.id = j.partner_id) AS partner_name,
+                  j.call_type, j.booked_in, j.booked_in_name, j.ref_jobsheet_no, (SELECT company_name FROM partners pa WHERE pa.id = j.partner_id) AS partner_name,
                   (SELECT count(*) FROM jobsheet_notes n WHERE n.jobsheet_id = j.id)::int AS note_count,
                   (SELECT client_name FROM clients cl WHERE cl.id = j.client_id) AS client_name,
                   (SELECT si.id FROM service_invoices si WHERE si.jobsheet_id = j.id LIMIT 1) AS invoice_id
@@ -239,7 +251,8 @@ jobsheetsRouter.get("/repeat", async (req, res) => {
   const exclude = Number(req.query.exclude) || 0;
   if (imei.length < 5) return void res.json({ rows: [] });
   const { rows } = await query(
-    `SELECT j.id, j.jobsheet_no, j.customer_name, j.phone, j.brand, j.model, j.problems, j.repair_status, j.device_status,
+    `SELECT j.id, j.jobsheet_no, j.customer_name, j.phone, j.brand, j.model, j.problems,
+            j.device_type, j.identifier_type, j.device_config, j.device_color, j.repair_status, j.device_status,
             j.created_at, j.delivered_at, i.id AS invoice_id, i.invoice_no, i.total AS invoice_total,
             w.days AS warranty_days, w.name AS warranty,
             CASE WHEN w.days > 0 THEN (COALESCE(j.delivered_at, i.created_at)::date + w.days) END AS warranty_until
@@ -287,7 +300,8 @@ jobsheetsRouter.get("/:id", async (req, res) => {
 });
 
 /** Insert one job sheet (with its customer, first timeline entry and optional internal note). Used by the form and the Excel import. */
-async function createJobsheet(c: Tx, data: JobIn, userId: number | null, receivedOn?: string | null) {
+async function createJobsheet(c: Tx, input: JobIn, userId: number | null, receivedOn?: string | null) {
+  const data = normBooked(input);
   checkIdentifier(data);
   checkMobile("Mobile number", data.phone, undefined, true);
   checkMobile("Alternate number", data.alt_phone);
@@ -314,9 +328,33 @@ async function createJobsheet(c: Tx, data: JobIn, userId: number | null, receive
   return rows[0];
 }
 
+/** More devices handed over together: each becomes its own job sheet with the same customer and source. */
+const extraDeviceSchema = z.object({
+  device_type: str, brand: z.string().trim().min(1, "Brand is required for every device"), model: str,
+  identifier_type: z.enum(["IMEI", "Serial No"]).default("IMEI"), imei: str,
+  problems: strList, remarks: str, ref_jobsheet_no: z.string().trim().max(60).default(""),
+});
+const createSchema = jobsheetSchema.extend({ extra_devices: z.array(extraDeviceSchema).max(19, "Add up to 20 devices at a time").default([]) });
+
 jobsheetsRouter.post("/", async (req, res) => {
-  const data = parse(jobsheetSchema, req.body);
-  const created = await tx((c) => createJobsheet(c, data, req.user?.id ?? null));
+  const { extra_devices, ...data } = parse(createSchema, req.body);
+  const created = await tx(async (c) => {
+    const first = await createJobsheet(c, data, req.user?.id ?? null);
+    const more: { id: number; jobsheet_no: string }[] = [];
+    for (const [i, d] of extra_devices.entries()) {
+      try {
+        const j = await createJobsheet(c, {
+          ...data, ...d, symptoms: [], device_config: "", device_color: "", accessories: ["Transceiver"], accessory_serials: {},
+          lock_type: "none", lock_value: "", estimated_cost: "", advance_paid: 0, loaner_given: false, loaner_brand: "", loaner_imei: "",
+          technician_remarks: "",
+        }, req.user?.id ?? null);
+        more.push({ id: j.id, jobsheet_no: j.jobsheet_no });
+      } catch (e) {
+        throw new HttpError(400, `Device ${i + 2}: ${(e as Error).message.replace(/\.$/, "")}. Nothing was saved.`);
+      }
+    }
+    return { ...first, also_created: more };
+  });
   res.status(201).json(created);
 });
 
@@ -392,6 +430,12 @@ jobsheetsRouter.post("/import", async (req, res) => {
     if (device === null) problems.push(`Device type "${g("device_type")}" is not one of ${IMPORT_DEVICE_TYPES.join(", ")}`);
     const warranty = pick(g("warranty_type"), IMPORT_WARRANTY, { no: "No Warranty", none: "No Warranty", nowarranty: "No Warranty", inwarranty: "Manufacturer", manufacturerwarranty: "Manufacturer", servicewarranty: "Service" });
     if (warranty === null) problems.push(`Warranty "${g("warranty_type")}" is not one of ${IMPORT_WARRANTY.join(", ")}`);
+    // Nothing / HMD, or any other portal name → "Others" with that name.
+    const bookedRaw = g("booked_in");
+    const bookedKnown = bookedRaw ? pick(bookedRaw, BOOKED_IN, { hmdglobal: "HMD", nokia: "HMD", cmf: "Nothing", other: "Others", none: "" }) : "";
+    const bookedIn = bookedKnown ?? "Others";
+    const bookedName = bookedKnown === null ? bookedRaw : "";
+    if (bookedIn === "Others" && !bookedName) problems.push("Booked in “Others” needs the brand or partner — write the name itself in that column");
     const t = g("title").toLowerCase().replace(/[\s.]/g, "");
     const title = ({ mr: "Mr.", mrs: "Mrs.", ms: "Ms.", miss: "Ms.", "m/s": "M/S.", messrs: "M/S." } as Record<string, string>)[t] ?? "";
 
@@ -413,7 +457,7 @@ jobsheetsRouter.post("/import", async (req, res) => {
       estimated_cost: g("estimated_cost"), advance_paid: advance || 0, expected_delivery: date("expected_delivery"),
       problems: list(g("problems")), symptoms: list(g("symptoms")), accessories: list(g("accessories")),
       remarks: g("remarks"), reference: g("reference"), internal_note: g("internal_note") || undefined,
-      call_type: ct, partner_id, client_id,
+      call_type: ct, partner_id, client_id, booked_in: bookedIn || "", booked_in_name: bookedName, ref_jobsheet_no: g("ref_jobsheet_no"),
     });
     if (!parsed.success) problems.push(...parsed.error.issues.map((x) => x.message));
     const phone = tenDigits(g("phone")), alt = tenDigits(g("alt_phone"));
@@ -442,7 +486,7 @@ jobsheetsRouter.post("/import", async (req, res) => {
         const j = await createJobsheet(c, r.data!, req.user?.id ?? null, r.received_on);
         out.push({ id: j.id, jobsheet_no: j.jobsheet_no });
       } catch (e) {
-        throw new HttpError(400, `Row ${r.row}: ${(e as Error).message}. Nothing was imported.`);
+        throw new HttpError(400, `Row ${r.row}: ${(e as Error).message.replace(/\.$/, "")}. Nothing was imported.`);
       }
     }
     return out;
@@ -452,7 +496,7 @@ jobsheetsRouter.post("/import", async (req, res) => {
 
 jobsheetsRouter.put("/:id", async (req, res) => {
   const id = idParam(req);
-  const data = parse(jobsheetSchema, req.body);
+  const data = normBooked(parse(jobsheetSchema, req.body));
   const updated = await tx(async (c) => {
     const old = (await c.query("SELECT imei, phone, alt_phone FROM jobsheets WHERE id = $1", [id])).rows[0];
     checkIdentifier(data, old?.imei);
