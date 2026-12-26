@@ -26,6 +26,7 @@ const item = z.object({
   source: z.string().trim().min(1).max(80).default("own_inventory"),
   supplier: str,
   cost: money,                            // what it cost us per unit (internal, for profit)
+  device_label: z.string().trim().max(120).default(""), // which device of a multi-device job sheet this line is for
 });
 type ItemIn = z.infer<typeof item> & { from_stock?: boolean };
 
@@ -94,7 +95,7 @@ async function markStockLines<T extends { item_type: string; source: string; job
 function linesOf(data: Data, k: Kind): ItemIn[] {
   const lines = [...data.items];
   if (k === SERVICE && data.service_charge > 0) {
-    lines.push({ name: "Service charge", price: data.service_charge, qty: 1, item_type: "service", hsn: "", discount: 0, warranty: "", unit: "Nos", gst_rate: null, source: "own_inventory", supplier: "", cost: 0 });
+    lines.push({ name: "Service charge", price: data.service_charge, qty: 1, item_type: "service", hsn: "", discount: 0, warranty: "", unit: "Nos", gst_rate: null, source: "own_inventory", supplier: "", cost: 0, device_label: "" });
   }
   return lines;
 }
@@ -145,13 +146,13 @@ async function restoreStock(c: pg.PoolClient, k: Kind, invoiceId: number, ref: I
 
 async function writeItems(c: pg.PoolClient, k: Kind, invoiceId: number, items: ReturnType<typeof computeInvoice<ItemIn>>["items"], refs: (number | null)[]) {
   for (const [i, it] of items.entries()) {
-    const extraCol = k === SERVICE ? ", job_part_id" : "";
-    const extraVal = k === SERVICE ? ", $21" : "";
+    const extraCol = k === SERVICE ? ", job_part_id, device_label" : "";
+    const extraVal = k === SERVICE ? ", $21, $22" : "";
     const isPart = it.item_type === "part" || it.item_type === "product";
     const params: unknown[] = [invoiceId, refs[i], it.name, it.price, it.qty, it.cgst, it.sgst, it.total,
       it.item_type, it.hsn, it.gst_rate, it.discount, it.warranty, it.unit || "Nos", it.taxable, it.igst,
       isPart ? it.source : "own_inventory", isPart ? it.supplier : "", isPart ? it.cost : 0, !!it.from_stock];
-    if (k === SERVICE) params.push(it.job_part_id ?? null);
+    if (k === SERVICE) params.push(it.job_part_id ?? null, (it as ItemIn).device_label ?? "");
     await c.query(
       `INSERT INTO ${k.items} (invoice_id, ${k.ref}, name, price, qty, cgst, sgst, total, item_type, hsn, gst_rate, discount, warranty, unit, taxable, igst, source, supplier, cost, from_stock${extraCol})
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20${extraVal})`, params);

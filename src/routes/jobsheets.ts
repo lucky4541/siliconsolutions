@@ -134,8 +134,9 @@ jobsheetsRouter.get("/", async (req, res) => {
   if (search) {
     const p = `%${search}%`;
     w.add(`(j.jobsheet_no ILIKE ? OR j.ref_jobsheet_no ILIKE ? OR j.customer_name ILIKE ? OR j.phone ILIKE ? OR j.imei ILIKE ? OR j.model ILIKE ?
+      OR EXISTS (SELECT 1 FROM jobsheet_devices d WHERE d.jobsheet_id = j.id AND (d.imei ILIKE ? OR d.model ILIKE ? OR d.ref_jobsheet_no ILIKE ?))
             OR EXISTS (SELECT 1 FROM partners pa WHERE pa.id = j.partner_id AND pa.company_name ILIKE ?)
-            OR EXISTS (SELECT 1 FROM clients cl WHERE cl.id = j.client_id AND cl.client_name ILIKE ?))`, p, p, p, p, p, p, p, p);
+            OR EXISTS (SELECT 1 FROM clients cl WHERE cl.id = j.client_id AND cl.client_name ILIKE ?))`, p, p, p, p, p, p, p, p, p, p, p);
   }
   if (q.repair_status) w.add("j.repair_status = ANY(?::smallint[])", String(q.repair_status).split(",").map(Number));
   if (q.call_type) w.add("j.call_type = ?", String(q.call_type));
@@ -155,7 +156,8 @@ jobsheetsRouter.get("/", async (req, res) => {
   const [{ rows }, count] = await Promise.all([
     query(`SELECT j.id, j.jobsheet_no, j.title, j.customer_name, j.phone, j.device_type, j.brand, j.model, j.imei,
                   j.repair_status, j.device_status, j.ready_for_handover, j.invoiced, j.expected_delivery, j.estimated_cost, j.created_at,
-                  j.call_type, j.booked_in, j.booked_in_name, j.ref_jobsheet_no, (SELECT company_name FROM partners pa WHERE pa.id = j.partner_id) AS partner_name,
+                  j.call_type, j.booked_in, j.booked_in_name, j.ref_jobsheet_no,
+                  (SELECT count(*) FROM jobsheet_devices d WHERE d.jobsheet_id = j.id)::int AS extra_devices, (SELECT company_name FROM partners pa WHERE pa.id = j.partner_id) AS partner_name,
                   (SELECT count(*) FROM jobsheet_notes n WHERE n.jobsheet_id = j.id)::int AS note_count,
                   (SELECT client_name FROM clients cl WHERE cl.id = j.client_id) AS client_name,
                   (SELECT si.id FROM service_invoices si WHERE si.jobsheet_id = j.id LIMIT 1) AS invoice_id
@@ -251,8 +253,11 @@ jobsheetsRouter.get("/repeat", async (req, res) => {
   const exclude = Number(req.query.exclude) || 0;
   if (imei.length < 5) return void res.json({ rows: [] });
   const { rows } = await query(
-    `SELECT j.id, j.jobsheet_no, j.customer_name, j.phone, j.brand, j.model, j.problems,
-            j.device_type, j.identifier_type, j.device_config, j.device_color, j.repair_status, j.device_status,
+    `SELECT j.id, j.jobsheet_no, j.customer_name, j.phone,
+            COALESCE(dv.brand, j.brand) AS brand, COALESCE(dv.model, j.model) AS model, COALESCE(dv.problems, j.problems) AS problems,
+            COALESCE(dv.device_type, j.device_type) AS device_type, COALESCE(dv.identifier_type, j.identifier_type) AS identifier_type,
+            CASE WHEN dv.id IS NULL THEN j.device_config ELSE '' END AS device_config, CASE WHEN dv.id IS NULL THEN j.device_color ELSE '' END AS device_color,
+            j.repair_status, j.device_status, dv.position AS device_position,
             j.created_at, j.delivered_at, i.id AS invoice_id, i.invoice_no, i.total AS invoice_total,
             w.days AS warranty_days, w.name AS warranty,
             CASE WHEN w.days > 0 THEN (COALESCE(j.delivered_at, i.created_at)::date + w.days) END AS warranty_until
@@ -263,7 +268,10 @@ jobsheetsRouter.get("/repeat", async (req, res) => {
        WHERE wr.name = i.warranty OR wr.name IN (SELECT it.warranty FROM service_invoice_items it WHERE it.invoice_id = i.id)
        ORDER BY wr.days DESC LIMIT 1
      ) w ON true
-     WHERE lower(j.imei) = lower($1) AND j.id <> $2
+     LEFT JOIN LATERAL (
+       SELECT d.* FROM jobsheet_devices d WHERE d.jobsheet_id = j.id AND lower(d.imei) = lower($1) AND lower(j.imei) <> lower($1) LIMIT 1
+     ) dv ON true
+     WHERE (lower(j.imei) = lower($1) OR dv.id IS NOT NULL) AND j.id <> $2
      ORDER BY j.created_at DESC LIMIT 10`,
     [imei, exclude]
   );
@@ -295,7 +303,7 @@ jobsheetsRouter.get("/:id", async (req, res) => {
   ]);
   res.json({
     ...rows[0], updates: updates.rows, invoice: invoice.rows[0] ?? null, lead: lead.rows[0] ?? null,
-    parts: parts.rows, engineer_name: engineer.rows[0]?.name ?? null,
+    parts: parts.rows, engineer_name: engineer.rows[0]?.name ?? null, devices: await devicesOf({ query }, id),
   });
 });
 
@@ -328,32 +336,54 @@ async function createJobsheet(c: Tx, input: JobIn, userId: number | null, receiv
   return rows[0];
 }
 
-/** More devices handed over together: each becomes its own job sheet with the same customer and source. */
+/** More devices handed over on the same visit: listed under this job sheet (device 1 is the job sheet's own device). */
 const extraDeviceSchema = z.object({
+  id: z.coerce.number().int().positive().optional(),
   device_type: str, brand: z.string().trim().min(1, "Brand is required for every device"), model: str,
   identifier_type: z.enum(["IMEI", "Serial No"]).default("IMEI"), imei: str,
   problems: strList, remarks: str, ref_jobsheet_no: z.string().trim().max(60).default(""),
 });
-const createSchema = jobsheetSchema.extend({ extra_devices: z.array(extraDeviceSchema).max(19, "Add up to 20 devices at a time").default([]) });
+type ExtraDevice = z.infer<typeof extraDeviceSchema>;
+const extraDevices = z.array(extraDeviceSchema).max(19, "Add up to 20 devices on one job sheet");
+const createSchema = jobsheetSchema.extend({ extra_devices: extraDevices.default([]) });
+// Edits only touch the devices when the list is sent (older app versions don't send it).
+const updateSchema = jobsheetSchema.extend({ extra_devices: extraDevices.optional() });
+
+/**
+ * Save the extra devices of a job sheet: update those with an id, add new ones, remove the ones left out.
+ * A device's own repair status is kept when its details are edited.
+ */
+async function saveDevices(c: Tx, jobId: number, devices: ExtraDevice[]) {
+  for (const [i, d] of devices.entries()) {
+    if (d.identifier_type === "IMEI") {
+      d.imei = d.imei.replace(/\s/g, "");
+      if (d.imei && !/^\d{15}$/.test(d.imei)) throw new HttpError(400, `Device ${i + 2}: IMEI must be exactly 15 digits. Choose S/N for serial numbers.`);
+    } else if (d.imei.length > 50) throw new HttpError(400, `Device ${i + 2}: serial number is too long`);
+  }
+  const keep = devices.filter((d) => d.id).map((d) => d.id!);
+  await c.query("DELETE FROM jobsheet_devices WHERE jobsheet_id = $1 AND NOT (id = ANY($2::int[]))", [jobId, keep]);
+  for (const [i, d] of devices.entries()) {
+    const v = [d.device_type, d.brand, d.model, d.identifier_type, d.imei, d.problems, d.remarks, d.ref_jobsheet_no, i + 2];
+    const upd = d.id ? await c.query(
+      `UPDATE jobsheet_devices SET device_type=$3, brand=$4, model=$5, identifier_type=$6, imei=$7, problems=$8, remarks=$9, ref_jobsheet_no=$10, position=$11
+       WHERE id = $1 AND jobsheet_id = $2`, [d.id, jobId, ...v]) : null;
+    if (!upd?.rowCount) {
+      await c.query(
+        `INSERT INTO jobsheet_devices (jobsheet_id, device_type, brand, model, identifier_type, imei, problems, remarks, ref_jobsheet_no, position)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [jobId, ...v]);
+    }
+  }
+}
+const devicesOf = (c: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> }, jobId: number) => c.query(
+  `SELECT d.*, u.name AS status_user_name FROM jobsheet_devices d LEFT JOIN users u ON u.id = d.status_user_id
+   WHERE d.jobsheet_id = $1 ORDER BY d.position, d.id`, [jobId]).then((r) => r.rows);
 
 jobsheetsRouter.post("/", async (req, res) => {
   const { extra_devices, ...data } = parse(createSchema, req.body);
   const created = await tx(async (c) => {
-    const first = await createJobsheet(c, data, req.user?.id ?? null);
-    const more: { id: number; jobsheet_no: string }[] = [];
-    for (const [i, d] of extra_devices.entries()) {
-      try {
-        const j = await createJobsheet(c, {
-          ...data, ...d, symptoms: [], device_config: "", device_color: "", accessories: ["Transceiver"], accessory_serials: {},
-          lock_type: "none", lock_value: "", estimated_cost: "", advance_paid: 0, loaner_given: false, loaner_brand: "", loaner_imei: "",
-          technician_remarks: "",
-        }, req.user?.id ?? null);
-        more.push({ id: j.id, jobsheet_no: j.jobsheet_no });
-      } catch (e) {
-        throw new HttpError(400, `Device ${i + 2}: ${(e as Error).message.replace(/\.$/, "")}. Nothing was saved.`);
-      }
-    }
-    return { ...first, also_created: more };
+    const job = await createJobsheet(c, data, req.user?.id ?? null);
+    await saveDevices(c, job.id, extra_devices.map(({ id: _id, ...d }) => d));
+    return { ...job, devices: await devicesOf(c, job.id) };
   });
   res.status(201).json(created);
 });
@@ -496,7 +526,8 @@ jobsheetsRouter.post("/import", async (req, res) => {
 
 jobsheetsRouter.put("/:id", async (req, res) => {
   const id = idParam(req);
-  const data = normBooked(parse(jobsheetSchema, req.body));
+  const { extra_devices, ...parsed } = parse(updateSchema, req.body);
+  const data = normBooked(parsed);
   const updated = await tx(async (c) => {
     const old = (await c.query("SELECT imei, phone, alt_phone FROM jobsheets WHERE id = $1", [id])).rows[0];
     checkIdentifier(data, old?.imei);
@@ -512,9 +543,37 @@ jobsheetsRouter.put("/:id", async (req, res) => {
     const { rows } = await c.query(`UPDATE jobsheets SET ${set}, updated_at = now() WHERE id = $1 RETURNING *`, [id, ...values]);
     if (!rows[0]) throw new HttpError(404, "Job sheet not found");
     if (internal_note) await c.query("INSERT INTO jobsheet_notes (jobsheet_id, user_id, body) VALUES ($1,$2,$3)", [id, req.user?.id ?? null, internal_note]);
-    return rows[0];
+    if (extra_devices) await saveDevices(c, id, extra_devices);
+    return { ...rows[0], devices: await devicesOf(c, id) };
   });
   res.json(updated);
+});
+
+/** Optional status for one of the extra devices (null = follows the job sheet's status again). Logged on the job's timeline. */
+const deviceStatusSchema = z.object({
+  repair_status: z.coerce.number().int().min(1).max(9).nullable(),
+  note: z.string().trim().max(500).default(""),
+});
+jobsheetsRouter.post("/:id/devices/:deviceId/status", async (req, res) => {
+  const id = idParam(req);
+  const deviceId = Number(req.params.deviceId);
+  if (!Number.isInteger(deviceId) || deviceId <= 0) throw new HttpError(400, "Invalid device");
+  const s = parse(deviceStatusSchema, req.body);
+  const result = await tx(async (c) => {
+    const { rows } = await c.query(
+      `UPDATE jobsheet_devices SET repair_status = $3, status_note = $4, status_updated_at = now(), status_user_id = $5
+       WHERE id = $2 AND jobsheet_id = $1 RETURNING *`, [id, deviceId, s.repair_status, s.repair_status ? s.note : "", req.user?.id ?? null]);
+    const d = rows[0];
+    if (!d) throw new HttpError(404, "Device not found on this job sheet");
+    const job = (await c.query("SELECT repair_status, device_status, ready_for_handover FROM jobsheets WHERE id = $1", [id])).rows[0];
+    const what = `Device ${d.position} · ${[d.brand, d.model].filter(Boolean).join(" ")}: ${s.repair_status ? REPAIR_LABELS[s.repair_status] : "follows the job status"}`;
+    await c.query(
+      `INSERT INTO jobsheet_updates (jobsheet_id, repair_status, device_status, remarks, technician_remarks, user_id, ready_for_handover)
+       VALUES ($1,$2,$3,$4,'',$5,$6)`,
+      [id, job.repair_status, job.device_status, s.note ? `${what} — ${s.note}` : what, req.user?.id ?? null, job.ready_for_handover]);
+    return devicesOf(c, id);
+  });
+  res.json({ devices: result });
 });
 
 jobsheetsRouter.post("/:id/status", async (req, res) => {

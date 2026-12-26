@@ -1303,3 +1303,28 @@ END $$;
 ALTER TABLE jobsheets ADD COLUMN IF NOT EXISTS booked_in_name text NOT NULL DEFAULT '';
 UPDATE jobsheets SET booked_in = '' WHERE booked_in = 'Silicon';
 UPDATE jobsheets SET ref_jobsheet_no = '' WHERE booked_in = '' AND ref_jobsheet_no <> '';
+
+-- More devices on the same job sheet (device 1 stays on the job sheet itself). One job status covers them all;
+-- repair_status here is optional and only set when a device's repair needs its own status (NULL = follows the job).
+CREATE TABLE IF NOT EXISTS jobsheet_devices (
+  id                serial PRIMARY KEY,
+  jobsheet_id       integer NOT NULL REFERENCES jobsheets(id) ON DELETE CASCADE,
+  position          integer NOT NULL DEFAULT 2,
+  device_type       text NOT NULL DEFAULT '',
+  brand             text NOT NULL DEFAULT '',
+  model             text NOT NULL DEFAULT '',
+  identifier_type   text NOT NULL DEFAULT 'IMEI',
+  imei              text NOT NULL DEFAULT '',
+  problems          text[] NOT NULL DEFAULT '{}',
+  remarks           text NOT NULL DEFAULT '',
+  ref_jobsheet_no   text NOT NULL DEFAULT '',
+  repair_status     integer,
+  status_note       text NOT NULL DEFAULT '',
+  status_updated_at timestamptz,
+  status_user_id    integer REFERENCES users(id) ON DELETE SET NULL,
+  created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS jobsheet_devices_job_idx ON jobsheet_devices (jobsheet_id);
+CREATE INDEX IF NOT EXISTS jobsheet_devices_imei_idx ON jobsheet_devices (lower(imei)) WHERE imei <> '';
+-- Which device an invoice line is for, when the job sheet has more than one ("Device 2 · Nothing Phone (2a)").
+ALTER TABLE service_invoice_items ADD COLUMN IF NOT EXISTS device_label text NOT NULL DEFAULT '';

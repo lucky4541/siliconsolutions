@@ -33,10 +33,19 @@ customersRouter.get("/lookup/:phone", async (req, res) => {
             jobsheet_no, created_at, times,
             customer_name, title, alt_phone, email, address, state
      FROM (
-       SELECT j.*, COALESCE(NULLIF(lower(trim(j.imei)), ''), lower(trim(j.brand)) || '|' || lower(trim(j.model))) AS key,
-              count(*) OVER (PARTITION BY COALESCE(NULLIF(lower(trim(j.imei)), ''), lower(trim(j.brand)) || '|' || lower(trim(j.model)))) AS times
-       FROM jobsheets j
-       WHERE (${last10("j.phone")} = $1 OR ${last10("j.alt_phone")} = $1) AND trim(j.brand) <> ''
+       SELECT y.*, COALESCE(NULLIF(lower(trim(y.imei)), ''), lower(trim(y.brand)) || '|' || lower(trim(y.model))) AS key,
+              count(*) OVER (PARTITION BY COALESCE(NULLIF(lower(trim(y.imei)), ''), lower(trim(y.brand)) || '|' || lower(trim(y.model)))) AS times
+       FROM (
+         -- each job sheet's own device, plus the extra devices listed on it
+         SELECT j.device_type, j.brand, j.model, j.imei, j.identifier_type, j.device_config, j.device_color, j.jobsheet_no, j.created_at,
+                j.customer_name, j.title, j.alt_phone, j.email, j.address, j.state
+         FROM jobsheets j WHERE (${last10("j.phone")} = $1 OR ${last10("j.alt_phone")} = $1)
+         UNION ALL
+         SELECT d.device_type, d.brand, d.model, d.imei, d.identifier_type, '', '', j.jobsheet_no, j.created_at,
+                j.customer_name, j.title, j.alt_phone, j.email, j.address, j.state
+         FROM jobsheet_devices d JOIN jobsheets j ON j.id = d.jobsheet_id
+         WHERE (${last10("j.phone")} = $1 OR ${last10("j.alt_phone")} = $1)
+       ) y WHERE trim(y.brand) <> ''
      ) x
      ORDER BY key, created_at DESC`, [ten]);
   const rows = devices.rows.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at)).slice(0, 200);
